@@ -1,10 +1,12 @@
 // Banco de pruebas de la capa OpenXR sin visor: simula el cargador y un runtime OpenXR con un
-// dispositivo Direct3D 11 real, publica un fotograma en la memoria compartida y comprueba que la capa
+// dispositivo Direct3D 11 o 12 real (las sesiones D3D12 son las que entrega OFXR-Bridge), publica un fotograma en la memoria compartida y comprueba que la capa
 // añade el quad con el tamaño, la postura y los píxeles correctos, y que detecta la mirada.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d12.h>
+#include <d3d12sdklayers.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +15,7 @@
 
 #define XR_USE_PLATFORM_WIN32
 #define XR_USE_GRAPHICS_API_D3D11
+#define XR_USE_GRAPHICS_API_D3D12
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <openxr/openxr_loader_negotiation.h>
@@ -25,8 +28,11 @@ static int fails = 0;
 static ID3D11Device* dev = nullptr;
 static ID3D11DeviceContext* ctx = nullptr;
 static std::vector<int64_t> offeredFormats;
+static bool use12 = false;
+static ID3D12Device* dev12 = nullptr;
+static ID3D12CommandQueue* queue12 = nullptr;
 
-struct MockSwapchain { std::vector<ID3D11Texture2D*> tex; uint32_t next = 0, w = 0, h = 0; int64_t fmt = 0; };
+struct MockSwapchain { std::vector<IUnknown*> tex; uint32_t next = 0, w = 0, h = 0; int64_t fmt = 0; };
 static std::vector<MockSwapchain*> swapchains;
 static XrPosef headPose{{0, 0, 0, 1}, {0, 0, 0}};
 static const XrCompositionLayerQuad* lastQuad = nullptr;
@@ -60,7 +66,17 @@ static XRAPI_ATTR XrResult XRAPI_CALL mEnumFormats(XrSession, uint32_t cap, uint
 static XRAPI_ATTR XrResult XRAPI_CALL mCreateSwapchain(XrSession, const XrSwapchainCreateInfo* ci, XrSwapchain* out) {
   auto* sc = new MockSwapchain();
   sc->w = ci->width; sc->h = ci->height; sc->fmt = ci->format;
-  for (int i = 0; i < 3; i++) {
+  for (int i = 0; i < 3 && use12; i++) {
+    D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = ci->width; d.Height = ci->height;
+    d.DepthOrArraySize = 1; d.MipLevels = 1; d.Format = (DXGI_FORMAT)ci->format; d.SampleDesc.Count = 1;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ID3D12Resource* t = nullptr;
+    if (FAILED(dev12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&t)))) return XR_ERROR_RUNTIME_FAILURE;
+    sc->tex.push_back(t);
+  }
+  for (int i = 0; i < 3 && !use12; i++) {
     D3D11_TEXTURE2D_DESC d{};
     d.Width = ci->width; d.Height = ci->height; d.MipLevels = 1; d.ArraySize = 1;
     d.Format = (DXGI_FORMAT)ci->format; d.SampleDesc.Count = 1; d.Usage = D3D11_USAGE_DEFAULT;
@@ -77,7 +93,12 @@ static XRAPI_ATTR XrResult XRAPI_CALL mDestroySwapchain(XrSwapchain) { return XR
 static XRAPI_ATTR XrResult XRAPI_CALL mEnumImages(XrSwapchain s, uint32_t cap, uint32_t* n, XrSwapchainImageBaseHeader* imgs) {
   auto* sc = reinterpret_cast<MockSwapchain*>(s);
   *n = (uint32_t)sc->tex.size();
-  if (cap) for (uint32_t i = 0; i < *n; i++) reinterpret_cast<XrSwapchainImageD3D11KHR*>(imgs)[i].texture = sc->tex[i];
+  if (cap && use12) {
+    if (imgs->type != XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR) return XR_ERROR_VALIDATION_FAILURE;
+    for (uint32_t i = 0; i < *n; i++) reinterpret_cast<XrSwapchainImageD3D12KHR*>(imgs)[i].texture = static_cast<ID3D12Resource*>(sc->tex[i]);
+  } else if (cap) {
+    for (uint32_t i = 0; i < *n; i++) reinterpret_cast<XrSwapchainImageD3D11KHR*>(imgs)[i].texture = static_cast<ID3D11Texture2D*>(sc->tex[i]);
+  }
   return XR_SUCCESS;
 }
 static XRAPI_ATTR XrResult XRAPI_CALL mAcquire(XrSwapchain s, const XrSwapchainImageAcquireInfo*, uint32_t* idx) {
@@ -116,7 +137,40 @@ static XRAPI_ATTR XrResult XRAPI_CALL mCreateApiLayerInstance(const XrInstanceCr
   *inst = (XrInstance)(uintptr_t)0x1234; return XR_SUCCESS;
 }
 
-static uint32_t readPixel(ID3D11Texture2D* tex, uint32_t x, uint32_t y) {
+// Lee un píxel de una textura D3D12 que debe estar en RENDER_TARGET, como la espera el runtime al soltarla.
+static uint32_t readPixel12(ID3D12Resource* tex, int64_t fmt, uint32_t w, uint32_t h, uint32_t x, uint32_t y) {
+  UINT pitch = (w * 4 + 255) & ~255u;
+  D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_READBACK;
+  D3D12_RESOURCE_DESC d{};
+  d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; d.Width = (UINT64)pitch * h; d.Height = 1; d.DepthOrArraySize = 1;
+  d.MipLevels = 1; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  ID3D12Resource* buf = nullptr; ID3D12CommandAllocator* al = nullptr; ID3D12GraphicsCommandList* li = nullptr; ID3D12Fence* fe = nullptr;
+  if (FAILED(dev12->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buf)))) return 0xDEADBEEF;
+  dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al));
+  dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al, nullptr, IID_PPV_ARGS(&li));
+  dev12->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fe));
+  D3D12_RESOURCE_BARRIER b{};
+  b.Transition.pResource = tex; b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET; b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+  li->ResourceBarrier(1, &b);
+  D3D12_TEXTURE_COPY_LOCATION to{}, from{};
+  to.pResource = buf; to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; to.PlacedFootprint.Footprint = {(DXGI_FORMAT)fmt, w, h, 1, pitch};
+  from.pResource = tex; from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  li->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+  std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+  li->ResourceBarrier(1, &b);
+  li->Close();
+  ID3D12CommandList* ls[] = {li};
+  queue12->ExecuteCommandLists(1, ls);
+  HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  queue12->Signal(fe, 1); fe->SetEventOnCompletion(1, ev); WaitForSingleObject(ev, 5000); CloseHandle(ev);
+  void* m = nullptr; buf->Map(0, nullptr, &m);
+  uint32_t v = *reinterpret_cast<uint32_t*>((uint8_t*)m + y * pitch + x * 4);
+  buf->Unmap(0, nullptr);
+  buf->Release(); li->Release(); al->Release(); fe->Release();
+  return v;
+}
+
+static uint32_t readPixel11(ID3D11Texture2D* tex, uint32_t x, uint32_t y) {
   D3D11_TEXTURE2D_DESC d; tex->GetDesc(&d);
   d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   ID3D11Texture2D* st = nullptr;
@@ -129,6 +183,10 @@ static uint32_t readPixel(ID3D11Texture2D* tex, uint32_t x, uint32_t y) {
   st->Release();
   return v;
 }
+static uint32_t readPixel(MockSwapchain* sc, int i, uint32_t x, uint32_t y) {
+  return use12 ? readPixel12(static_cast<ID3D12Resource*>(sc->tex[i]), sc->fmt, sc->w, sc->h, x, y)
+               : readPixel11(static_cast<ID3D11Texture2D*>(sc->tex[i]), x, y);
+}
 
 int main(int argc, char** argv) {
   const char* dllPath = argc > 1 ? argv[1] : "native/bin/lfkb_openxr_layer.dll";
@@ -136,6 +194,14 @@ int main(int argc, char** argv) {
   HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
   if (FAILED(hr)) hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
   CHECK(SUCCEEDED(hr), "Dispositivo D3D11 creado");
+  // Con el validador de Direct3D 12 (Herramientas de gráficos de Windows), si está instalado.
+  ID3D12Debug* dbg = nullptr;
+  bool validator = SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&dbg)));
+  if (validator) dbg->EnableDebugLayer();
+  hr = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev12));
+  D3D12_COMMAND_QUEUE_DESC qd{};
+  if (SUCCEEDED(hr)) hr = dev12->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue12));
+  CHECK(SUCCEEDED(hr), "Dispositivo D3D12 creado (%s)", validator ? "con validador" : "sin validador instalado");
 
   // Memoria compartida con un fotograma de prueba (como haría la app)
   // Nombre propio: si LF Kneeboard está abierto en este PC, su latido no se cruza con la prueba.
@@ -191,15 +257,21 @@ int main(int argc, char** argv) {
   req.getInstanceProcAddr(inst, "xrEndFrame", (PFN_xrVoidFunction*)&endFrame);
   CHECK((void*)endFrame != (void*)mEndFrame, "xrEndFrame interceptado por la capa");
 
-  for (int round = 0; round < 2; round++) {
+  for (int step = 0; step < 4; step++) {
+    const int round = step % 2;
+    use12 = step >= 2;
     offeredFormats = round == 0 ? std::vector<int64_t>{DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB}
                                 : std::vector<int64_t>{DXGI_FORMAT_R8G8B8A8_UNORM_SRGB};
     XrGraphicsBindingD3D11KHR bind{XR_TYPE_GRAPHICS_BINDING_D3D11_KHR};
     bind.device = dev;
     XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
     sci.next = &bind;
+    XrGraphicsBindingD3D12KHR bind12{XR_TYPE_GRAPHICS_BINDING_D3D12_KHR};
+    bind12.device = dev12;
+    bind12.queue = queue12;
+    if (use12) sci.next = &bind12;
     XrSession session;
-    CHECK(createSession(inst, &sci, &session) == XR_SUCCESS, "[%s] Sesión D3D11 creada", round ? "RGBA" : "BGRA");
+    CHECK(createSession(inst, &sci, &session) == XR_SUCCESS, "[%s] Sesión D3D%d creada", round ? "RGBA" : "BGRA", use12 ? 12 : 11);
 
     XrCompositionLayerProjection proj{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const XrCompositionLayerBaseHeader* layers[] = {(XrCompositionLayerBaseHeader*)&proj};
@@ -220,7 +292,7 @@ int main(int argc, char** argv) {
             lastQuad->subImage.imageRect.extent.width, lastQuad->subImage.imageRect.extent.height);
       CHECK(shm->views[0].gazed == 0, "Mirando al frente: no cuenta como mirarlo");
       MockSwapchain* sc = lastQuadSc;
-      uint32_t p0 = readPixel(sc->tex[0], 0, 0), p1 = readPixel(sc->tex[0], 7, 5);
+      uint32_t p0 = readPixel(sc, 0, 0, 0), p1 = readPixel(sc, 0, 7, 5);
       uint32_t want0 = sc->fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? 0xFFC04020u : 0xFF2040C0u;
       uint32_t want1 = 0xFF00FF00u;
       CHECK(p0 == want0 && p1 == want1, "Píxeles subidos a la textura del visor (%08X, %08X)", p0, p1);
@@ -249,13 +321,35 @@ int main(int argc, char** argv) {
           "Cruz del centro: capa ligada a la cabeza (%u capas)", lastLayerCount);
     if (ret) {
       auto* rsc = reinterpret_cast<MockSwapchain*>(ret->subImage.swapchain);
-      uint32_t c = readPixel(rsc->tex[0], 31, 20), bg = readPixel(rsc->tex[0], 2, 2);
+      uint32_t c = readPixel(rsc, 0, 31, 20), bg = readPixel(rsc, 0, 2, 2);
       uint32_t red = rsc->fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? 0xFF552DFFu : 0xFFFF2D55u;
       CHECK(c == red && (bg >> 24) == 0, "Cruz roja con fondo transparente (%08X, %08X)", c, bg);
     }
     shm->reticle = 0;
     endFrame(session, &fei);
     CHECK(lastLayerCount == 2, "Sin cruz cuando la app no la pide");
+    // Cambiar el tamaño de la imagen (Nitidez en VR) e imágenes grandes seguidas: sin errores y con el contenido bueno.
+    {
+      const uint32_t BW = 1584, BH = 2200;
+      for (int n = 1; n <= 12; n++) {
+        uint32_t* big = (uint32_t*)lfkbSlot(shm, 0, 0);
+        for (uint32_t i = 0; i < BW * BH; i++) big[i] = 0xFF000000u | (uint32_t)(n * 16);
+        v.width = BW; v.height = BH; v.seq++;
+        shm->heartbeat++;
+        endFrame(session, &fei);
+      }
+      for (int i = 0; i < 5; i++) { Sleep(20); shm->heartbeat++; endFrame(session, &fei); }
+      MockSwapchain* sc = lastQuadSc;
+      int last = (sc->next + 2) % 3;
+      uint32_t p = readPixel(sc, last, BW - 1, BH - 1);
+      uint32_t want = sc->fmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? 0xFFC00000u : 0xFF0000C0u;
+      CHECK(sc->w == BW && sc->h == BH && p == want, "Imagen de %ux%u, la última que se mandó (%08X)", sc->w, sc->h, p);
+      for (uint32_t i = 0; i < W * H; i++) px[i] = 0xFF2040C0u;
+      px[5 * W + 7] = 0xFF00FF00u;
+      v.width = W; v.height = H; v.seq++;
+      shm->heartbeat++;
+      endFrame(session, &fei);
+    }
     // Ocultarlo
     shm->views[0].visible = 0;
     endFrame(session, &fei);
@@ -300,6 +394,32 @@ int main(int argc, char** argv) {
     req.getInstanceProcAddr(inst, "xrDestroySession", (PFN_xrVoidFunction*)&destroySession);
     destroySession(session);
     shm->heartbeat++;
+  }
+  if (validator) {
+    ID3D12InfoQueue* iq = nullptr;
+    UINT64 bad = 0;
+    if (SUCCEEDED(dev12->QueryInterface(IID_PPV_ARGS(&iq)))) {
+      for (UINT64 i = 0; i < iq->GetNumStoredMessages(); i++) {
+        SIZE_T len = 0;
+        iq->GetMessage(i, nullptr, &len);
+        std::vector<char> buf(len);
+        auto* m = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+        if (FAILED(iq->GetMessage(i, m, &len)) || m->Severity > D3D12_MESSAGE_SEVERITY_WARNING) continue;
+        bad++;
+        printf("     D3D12: %s\n", m->pDescription);
+      }
+      iq->Release();
+    }
+    CHECK(bad == 0, "El validador de Direct3D 12 no se queja de nada (%llu avisos)", (unsigned long long)bad);
+  }
+  {
+    // Otra API gráfica: se deja pasar y se dice cuál es.
+    XrBaseInStructure vk{XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR};
+    XrSessionCreateInfo sci{XR_TYPE_SESSION_CREATE_INFO};
+    sci.next = &vk;
+    XrSession session;
+    XrFrameEndInfo fei{XR_TYPE_FRAME_END_INFO};
+    CHECK(createSession(inst, &sci, &session) == XR_SUCCESS && endFrame(session, &fei) == XR_SUCCESS && lastLayerCount == 0, "Sesión Vulkan: pasa sin tocarla");
   }
   printf(fails ? "\n%d fallos\n" : "\nTodo correcto\n", fails);
   return fails ? 1 : 0;

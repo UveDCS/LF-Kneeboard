@@ -1,9 +1,11 @@
 // Capa implícita de OpenXR: añade el kneeboard como capa "quad" en cada fotograma de DCS.
-// Solo actúa en sesiones Direct3D 11 (las que usa DCS). Si la app no está abierta, no hace nada.
+// Actúa en sesiones Direct3D 11 (las que usa DCS) y Direct3D 12 (las que entregan capas como OFXR-Bridge, que se
+// ponen entre DCS y esta y convierten la sesión). Si la app no está abierta, no hace nada.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d12.h>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +15,7 @@
 
 #define XR_USE_PLATFORM_WIN32
 #define XR_USE_GRAPHICS_API_D3D11
+#define XR_USE_GRAPHICS_API_D3D12
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 #include <openxr/openxr_loader_negotiation.h>
@@ -157,10 +160,136 @@ V3 qrot(XrQuaternionf q, V3 v) {
   return v + t * q.w + c;
 }
 
+// ---------------------------------------------------------------- subida de imágenes en Direct3D 12
+// En D3D12 no hay UpdateSubresource: la imagen se copia a un búfer de subida y de ahí a la textura con una lista de
+// comandos. Tres huecos por turnos, para no pisar uno que la tarjeta todavía está leyendo ni hacer esperar a DCS.
+template <typename T>
+void drop(T*& p) {
+  if (p) p->Release();
+  p = nullptr;
+}
+
+struct Uploader12 {
+  struct Slot {
+    ID3D12CommandAllocator* alloc = nullptr;
+    ID3D12Resource* buffer = nullptr;
+    uint8_t* mapped = nullptr;
+    UINT64 size = 0;
+    UINT64 fence = 0;
+  };
+  ID3D12Device* device = nullptr;
+  ID3D12CommandQueue* queue = nullptr;
+  ID3D12GraphicsCommandList* list = nullptr;
+  ID3D12Fence* fence = nullptr;
+  HANDLE event = nullptr;
+  UINT64 value = 0;
+  Slot slots[3];
+  int next = 0;
+
+  bool init(ID3D12Device* d, ID3D12CommandQueue* q) {
+    device = d;
+    queue = q;
+    device->AddRef();
+    queue->AddRef();
+    for (auto& s : slots) {
+      if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.alloc)))) return false;
+    }
+    if (FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slots[0].alloc, nullptr, IID_PPV_ARGS(&list)))) return false;
+    list->Close();
+    if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
+    event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return event != nullptr;
+  }
+
+  // ¿Se puede escribir ya en el hueco que toca? Si no, la imagen se queda para el siguiente fotograma.
+  bool ready() const { return fence->GetCompletedValue() >= slots[next].fence; }
+
+  // Espera a que la tarjeta acabe con todo lo enviado (antes de destruir texturas o búferes).
+  void waitIdle() {
+    if (!fence || !event || fence->GetCompletedValue() >= value) return;
+    if (SUCCEEDED(fence->SetEventOnCompletion(value, event))) WaitForSingleObject(event, 1000);
+  }
+
+  bool reserve(Slot& s, UINT64 bytes) {
+    if (s.buffer && s.size >= bytes) return true;
+    drop(s.buffer);
+    s.mapped = nullptr;
+    s.size = 0;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = bytes;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+                                               nullptr, IID_PPV_ARGS(&s.buffer)))) return false;
+    D3D12_RANGE none{0, 0};
+    void* ptr = nullptr;
+    if (FAILED(s.buffer->Map(0, &none, &ptr))) {
+      drop(s.buffer);
+      return false;
+    }
+    s.mapped = static_cast<uint8_t*>(ptr);
+    s.size = bytes;
+    return true;
+  }
+
+  // Copia «data» (BGRA o RGBA, filas seguidas) a la textura. OpenXR la entrega y la quiere de vuelta en RENDER_TARGET.
+  bool copy(ID3D12Resource* texture, const uint8_t* data, uint32_t w, uint32_t h, DXGI_FORMAT format) {
+    Slot& s = slots[next];
+    const UINT pitch = (w * 4 + D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1) & ~(UINT)(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT - 1);
+    if (!reserve(s, (UINT64)pitch * h)) return false;
+    for (uint32_t y = 0; y < h; y++) memcpy(s.mapped + (size_t)y * pitch, data + (size_t)y * w * 4, (size_t)w * 4);
+    if (FAILED(s.alloc->Reset()) || FAILED(list->Reset(s.alloc, nullptr))) return false;
+    D3D12_RESOURCE_BARRIER b{};
+    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    b.Transition.pResource = texture;
+    b.Transition.Subresource = 0;
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    list->ResourceBarrier(1, &b);
+    D3D12_TEXTURE_COPY_LOCATION dst{};
+    dst.pResource = texture;
+    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION from{};
+    from.pResource = s.buffer;
+    from.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    from.PlacedFootprint.Footprint = {format, w, h, 1, pitch};
+    list->CopyTextureRegion(&dst, 0, 0, 0, &from, nullptr);
+    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    list->ResourceBarrier(1, &b);
+    if (FAILED(list->Close())) return false;
+    ID3D12CommandList* lists[] = {list};
+    queue->ExecuteCommandLists(1, lists);
+    s.fence = ++value;
+    queue->Signal(fence, value);
+    next = (next + 1) % 3;
+    return true;
+  }
+
+  ~Uploader12() {
+    waitIdle();
+    for (auto& s : slots) {
+      drop(s.buffer);
+      drop(s.alloc);
+    }
+    drop(list);
+    drop(fence);
+    if (event) CloseHandle(event);
+    drop(queue);
+    drop(device);
+  }
+};
+
 // ---------------------------------------------------------------- estado de sesión
 struct ViewState {
   XrSwapchain swapchain = XR_NULL_HANDLE;
-  std::vector<XrSwapchainImageD3D11KHR> images;
+  std::vector<IUnknown*> images;  // ID3D11Texture2D* o ID3D12Resource*, según la sesión
   uint32_t w = 0, h = 0;
   uint32_t lastSeq = 0xFFFFFFFF;
   bool hasImage = false;
@@ -172,6 +301,7 @@ struct Session {
   XrSession handle = XR_NULL_HANDLE;
   ID3D11Device* device = nullptr;
   ID3D11DeviceContext* context = nullptr;
+  Uploader12* d12 = nullptr;  // solo en sesiones Direct3D 12
   XrSpace local = XR_NULL_HANDLE;
   XrSpace view = XR_NULL_HANDLE;
   int64_t format = 0;
@@ -216,6 +346,7 @@ void destroyReticle(Session* s) {
 }
 
 void destroyViews(Session* s) {
+  if (s->d12) s->d12->waitIdle();
   destroyReticle(s);
   for (auto& v : s->views) {
     if (v.swapchain) xDestroySwapchain(v.swapchain);
@@ -228,9 +359,36 @@ void destroySession(Session* s) {
   destroyViews(s);
   if (s->local) xDestroySpace(s->local);
   if (s->view) xDestroySpace(s->view);
+  delete s->d12;
   if (s->context) s->context->Release();
   if (s->device) s->device->Release();
   delete s;
+}
+
+// Texturas de una swapchain, en el tipo de la API gráfica de la sesión.
+std::vector<IUnknown*> swapchainTextures(Session* s, XrSwapchain sc) {
+  uint32_t n = 0;
+  std::vector<IUnknown*> out;
+  if (XR_FAILED(xEnumerateSwapchainImages(sc, 0, &n, nullptr)) || !n) return out;
+  if (s->d12) {
+    std::vector<XrSwapchainImageD3D12KHR> imgs(n, XrSwapchainImageD3D12KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D12_KHR});
+    if (XR_SUCCEEDED(xEnumerateSwapchainImages(sc, n, &n, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data())))) {
+      for (auto& i : imgs) out.push_back(i.texture);
+    }
+  } else {
+    std::vector<XrSwapchainImageD3D11KHR> imgs(n, XrSwapchainImageD3D11KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
+    if (XR_SUCCEEDED(xEnumerateSwapchainImages(sc, n, &n, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data())))) {
+      for (auto& i : imgs) out.push_back(i.texture);
+    }
+  }
+  return out;
+}
+
+bool writeTexture(Session* s, IUnknown* texture, const uint8_t* data, uint32_t w, uint32_t h) {
+  if (!texture) return false;
+  if (s->d12) return s->d12->copy(static_cast<ID3D12Resource*>(texture), data, w, h, (DXGI_FORMAT)s->format);
+  s->context->UpdateSubresource(static_cast<ID3D11Texture2D*>(texture), 0, nullptr, data, w * 4, 0);
+  return true;
 }
 
 bool pickFormat(Session* s) {
@@ -257,6 +415,7 @@ bool pickFormat(Session* s) {
 bool ensureSwapchain(Session* s, ViewState& v, uint32_t w, uint32_t h) {
   if (v.swapchain && v.w == w && v.h == h) return true;
   if (v.swapchain) {
+    if (s->d12) s->d12->waitIdle();
     xDestroySwapchain(v.swapchain);
     v = ViewState{};
   }
@@ -276,19 +435,19 @@ bool ensureSwapchain(Session* s, ViewState& v, uint32_t w, uint32_t h) {
     v.swapchain = XR_NULL_HANDLE;
     return false;
   }
-  uint32_t n = 0;
-  xEnumerateSwapchainImages(v.swapchain, 0, &n, nullptr);
-  v.images.assign(n, XrSwapchainImageD3D11KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
-  xEnumerateSwapchainImages(v.swapchain, n, &n, reinterpret_cast<XrSwapchainImageBaseHeader*>(v.images.data()));
+  v.images = swapchainTextures(s, v.swapchain);
   v.w = w;
   v.h = h;
-  logf("Swapchain %ux%u creada (%u imágenes)", w, h, n);
+  logf("Swapchain %ux%u creada (%u imágenes)", w, h, (unsigned)v.images.size());
   return true;
 }
 
-void upload(Session* s, ViewState& v, const uint8_t* src) {
+// Devuelve false si esta vez no se ha podido (se reintenta en el siguiente fotograma).
+bool upload(Session* s, ViewState& v, const uint8_t* src) {
   uint32_t index = 0;
-  if (XR_FAILED(xAcquireSwapchainImage(v.swapchain, nullptr, &index))) return;
+  if (s->d12 && !s->d12->ready()) return false;
+  if (XR_FAILED(xAcquireSwapchainImage(v.swapchain, nullptr, &index))) return false;
+  bool done = false;
   XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
   wi.timeout = 50000000;  // 50 ms
   if (XR_SUCCEEDED(xWaitSwapchainImage(v.swapchain, &wi))) {
@@ -304,11 +463,12 @@ void upload(Session* s, ViewState& v, const uint8_t* src) {
       }
       data = s->scratch.data();
     }
-    s->context->UpdateSubresource(v.images[index].texture, 0, nullptr, data, v.w * 4, 0);
-    v.hasImage = true;
+    done = index < v.images.size() && writeTexture(s, v.images[index], data, v.w, v.h);
+    if (done) v.hasImage = true;
   }
   XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
   xReleaseSwapchainImage(v.swapchain, &ri);
+  return done;
 }
 
 bool locateHead(Session* s, XrTime time, XrPosef* out) {
@@ -372,14 +532,13 @@ uint32_t buildLayers(Session* s, XrTime displayTime, XrCompositionLayerQuad* qua
       MemoryBarrier();
       LARGE_INTEGER u0;
       QueryPerformanceCounter(&u0);
-      upload(s, v, lfkbSlot(gShm, i, cfg.front & 1u));
-      {
+      if (upload(s, v, lfkbSlot(gShm, i, cfg.front & 1u))) {
+        v.lastSeq = seq;
         double ms = msSince(u0);
         gPerf.uploads++;
         gPerf.uploadMs += ms;
         if (ms > gPerf.maxUploadMs) gPerf.maxUploadMs = ms;
       }
-      v.lastSeq = seq;
     }
     if (!v.hasImage) continue;
 
@@ -444,10 +603,8 @@ uint32_t buildLayers(Session* s, XrTime displayTime, XrCompositionLayerQuad* qua
       ci.arraySize = 1;
       ci.mipCount = 1;
       if (s->format && XR_SUCCEEDED(xCreateSwapchain(s->handle, &ci, &s->reticle))) {
-        uint32_t n = 0;
-        xEnumerateSwapchainImages(s->reticle, 0, &n, nullptr);
-        std::vector<XrSwapchainImageD3D11KHR> imgs(n, XrSwapchainImageD3D11KHR{XR_TYPE_SWAPCHAIN_IMAGE_D3D11_KHR});
-        xEnumerateSwapchainImages(s->reticle, n, &n, reinterpret_cast<XrSwapchainImageBaseHeader*>(imgs.data()));
+        if (s->d12) s->d12->waitIdle();  // solo la primera vez: la cruz se sube una vez y no se puede saltar
+        std::vector<IUnknown*> imgs = swapchainTextures(s, s->reticle);
         std::vector<uint8_t> px;
         makeReticle(px, s->swizzle);
         uint32_t index = 0;
@@ -455,8 +612,7 @@ uint32_t buildLayers(Session* s, XrTime displayTime, XrCompositionLayerQuad* qua
           XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
           wi.timeout = 50000000;
           if (XR_SUCCEEDED(xWaitSwapchainImage(s->reticle, &wi))) {
-            s->context->UpdateSubresource(imgs[index].texture, 0, nullptr, px.data(), RETICLE_PX * 4, 0);
-            s->reticleReady = true;
+            s->reticleReady = index < imgs.size() && writeTexture(s, imgs[index], px.data(), RETICLE_PX, RETICLE_PX);
           }
           XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
           xReleaseSwapchainImage(s->reticle, &ri);
@@ -486,22 +642,36 @@ uint32_t buildLayers(Session* s, XrTime displayTime, XrCompositionLayerQuad* qua
 XRAPI_ATTR XrResult XRAPI_CALL hookCreateSession(XrInstance instance, const XrSessionCreateInfo* info, XrSession* session) {
   XrResult r = nextCreateSession(instance, info, session);
   if (XR_FAILED(r)) return r;
-  const XrBaseInStructure* it = static_cast<const XrBaseInStructure*>(info->next);
   const XrGraphicsBindingD3D11KHR* d3d = nullptr;
-  for (; it; it = it->next) {
+  const XrGraphicsBindingD3D12KHR* d3d12 = nullptr;
+  const char* other = "sin API gráfica";
+  for (auto* it = static_cast<const XrBaseInStructure*>(info->next); it; it = it->next) {
     if (it->type == XR_TYPE_GRAPHICS_BINDING_D3D11_KHR) d3d = reinterpret_cast<const XrGraphicsBindingD3D11KHR*>(it);
+    if (it->type == XR_TYPE_GRAPHICS_BINDING_D3D12_KHR) d3d12 = reinterpret_cast<const XrGraphicsBindingD3D12KHR*>(it);
+    if (it->type == XR_TYPE_GRAPHICS_BINDING_VULKAN_KHR) other = "Vulkan";
+    if (it->type == XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR) other = "OpenGL";
   }
-  if (!d3d) {
-    logf("Sesión sin Direct3D 11: el kneeboard no se mostrará en esta sesión");
+  if (!d3d && !d3d12) {
+    logf("Sesión sin Direct3D 11 ni 12 (%s): el kneeboard no se mostrará en esta sesión", other);
     return r;
   }
   std::lock_guard<std::mutex> lock(gMutex);
   destroySession(gSession);
+  gSession = nullptr;
   Session* s = new Session();
   s->handle = *session;
-  s->device = d3d->device;
-  s->device->AddRef();
-  s->device->GetImmediateContext(&s->context);
+  if (d3d) {
+    s->device = d3d->device;
+    s->device->AddRef();
+    s->device->GetImmediateContext(&s->context);
+  } else {
+    s->d12 = new Uploader12();
+    if (!s->d12->init(d3d12->device, d3d12->queue)) {
+      logf("No se pudo preparar Direct3D 12: el kneeboard no se mostrará en esta sesión");
+      destroySession(s);
+      return r;
+    }
+  }
   XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
   rs.poseInReferenceSpace.orientation.w = 1;
   rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
@@ -509,7 +679,7 @@ XRAPI_ATTR XrResult XRAPI_CALL hookCreateSession(XrInstance instance, const XrSe
   rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
   xCreateReferenceSpace(*session, &rs, &s->view);
   gSession = s;
-  logf("Sesión D3D11 creada");
+  logf(s->d12 ? "Sesión D3D12 creada (hay otra capa entre DCS y el kneeboard)" : "Sesión D3D11 creada");
   return r;
 }
 

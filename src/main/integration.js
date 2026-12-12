@@ -195,8 +195,10 @@ function registeredLayers() {
 }
 
 function layerStatus(manifest) {
-  const mine = registeredLayers().find((l) => path.resolve(l.path).toLowerCase() === path.resolve(manifest).toLowerCase());
-  const others = registeredLayers().filter((l) => /kneeboard/i.test(l.path) && l !== mine);
+  // Una sola lectura: con dos, «mine» nunca era el mismo objeto y la propia capa salía como «otro kneeboard».
+  const all = registeredLayers();
+  const mine = all.find((l) => path.resolve(l.path).toLowerCase() === path.resolve(manifest).toLowerCase());
+  const others = all.filter((l) => /kneeboard/i.test(l.path) && l !== mine);
   return { registered: !!mine && !mine.disabled, manifest, others };
 }
 
@@ -234,13 +236,13 @@ function layerLog(file = LAYER_LOG) {
     return -1;
   };
   const conn = lastIdx(/^Conectado con LF Kneeboard/);
-  const prob = lastIdx(/^Sin conexión|^Sesión sin Direct3D|versión distinta/);
+  const prob = lastIdx(/^Sin conexión|^Sesión sin Direct3D|^No se pudo preparar Direct3D|versión distinta/);
   const elev = lastIdx(/^DCS se ejecuta/);
   return {
     file,
     at,
     loaded: lastIdx(/^Instancia OpenXR creada/) >= 0,
-    session: lastIdx(/^Sesión D3D11 creada/) >= 0,
+    session: lastIdx(/^Sesión D3D1[12] creada/) >= 0,
     connected: conn >= 0,
     problem: prob > conn ? lines[prob] : null,
     dcsElevated: elev >= 0 ? /como administrador/.test(lines[elev]) : null,
