@@ -578,8 +578,15 @@ XRAPI_ATTR XrResult XRAPI_CALL hookDestroyInstance(XrInstance instance) {
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL layerGetInstanceProcAddr(XrInstance instance, const char* name, PFN_xrVoidFunction* fn) {
+  if (!name || !fn) return XR_ERROR_VALIDATION_FAILURE;
+  // Hay capas (OFXR-Bridge) que preguntan por funciones antes de crear la instancia: todavía no se sabe cuál es la
+  // siguiente de la cadena. Sin esta comprobación se llamaba a una dirección 0 y DCS se cerraba al entrar en VR.
+  if (!nextGetInstanceProcAddr) {
+    *fn = nullptr;
+    return XR_ERROR_HANDLE_INVALID;
+  }
   XrResult r = nextGetInstanceProcAddr(instance, name, fn);
-  if (XR_FAILED(r) || !fn || !*fn) return r;
+  if (XR_FAILED(r) || !*fn) return r;
   if (!strcmp(name, "xrGetInstanceProcAddr")) {
     *fn = reinterpret_cast<PFN_xrVoidFunction>(layerGetInstanceProcAddr);
   } else if (!strcmp(name, "xrCreateSession")) {
@@ -606,7 +613,9 @@ void load(XrInstance inst, const char* name, T& out) {
 }
 
 XRAPI_ATTR XrResult XRAPI_CALL layerCreateApiLayerInstance(const XrInstanceCreateInfo* info, const XrApiLayerCreateInfo* layerInfo, XrInstance* instance) {
-  if (!layerInfo || !layerInfo->nextInfo) return XR_ERROR_INITIALIZATION_FAILED;
+  if (!layerInfo || !layerInfo->nextInfo || !layerInfo->nextInfo->nextGetInstanceProcAddr || !layerInfo->nextInfo->nextCreateApiLayerInstance) {
+    return XR_ERROR_INITIALIZATION_FAILED;
+  }
   nextGetInstanceProcAddr = layerInfo->nextInfo->nextGetInstanceProcAddr;
   XrApiLayerCreateInfo nextLayerInfo = *layerInfo;
   nextLayerInfo.nextInfo = layerInfo->nextInfo->next;

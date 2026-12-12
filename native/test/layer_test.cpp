@@ -166,6 +166,15 @@ int main(int argc, char** argv) {
   XrNegotiateApiLayerRequest req{XR_LOADER_INTERFACE_STRUCT_API_LAYER_REQUEST, XR_API_LAYER_INFO_STRUCT_VERSION, sizeof(req)};
   CHECK(negotiate(&li, "XR_APILAYER_LAFUNDACION_kneeboard", &req) == XR_SUCCESS, "Negociación con el cargador");
 
+  // Otras capas (OFXR-Bridge) preguntan por funciones antes de que se cree la instancia: entonces la capa todavía
+  // no sabe cuál es la siguiente de la cadena y llamaba a una dirección 0, lo que cerraba DCS al entrar en VR.
+  for (const char* early : {"xrEnumerateInstanceExtensionProperties", "xrGetInstanceProcAddr", "xrCreateSession"}) {
+    PFN_xrVoidFunction f = (PFN_xrVoidFunction)(uintptr_t)0x1;
+    fflush(stdout);
+    XrResult r = req.getInstanceProcAddr(XR_NULL_HANDLE, early, &f);
+    CHECK(XR_FAILED(r) && f == nullptr, "%s antes de crear la instancia: error controlado (%d)", early, (int)r);
+  }
+
   XrApiLayerNextInfo next{XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO, XR_API_LAYER_NEXT_INFO_STRUCT_VERSION, sizeof(next)};
   strcpy(next.layerName, "XR_APILAYER_LAFUNDACION_kneeboard");
   next.nextGetInstanceProcAddr = mGetProcAddr;
